@@ -76,6 +76,61 @@ SUBMISSIONS: dict[str, Any] = {
     },
 }
 
+# What SEC's company facts list for Apple, in millions of dollars: each 10-K's numbers for its own
+# fiscal year, the latest one's for the year before too, and a 10-Q's for its quarter.
+_REPORTED = [
+    (
+        "0000320193-25-000079",
+        "2024-09-29",
+        "2025-09-27",
+        {"revenue": 416_161, "operating": 133_050, "net": 112_010},
+    ),
+    (
+        "0000320193-25-000079",
+        "2023-10-01",
+        "2024-09-28",
+        {"revenue": 391_035, "operating": 123_216, "net": 93_736},
+    ),
+    (
+        "0000320193-24-000123",
+        "2023-10-01",
+        "2024-09-28",
+        {"revenue": 391_035, "operating": 123_216, "net": 93_736},
+    ),
+    (
+        "0000320193-23-000106",
+        "2022-09-25",
+        "2023-09-30",
+        {"revenue": 383_285, "operating": 114_301, "net": 96_995},
+    ),
+    (
+        "0000320193-26-000006",
+        "2025-09-28",
+        "2025-12-27",
+        {"revenue": 143_756, "operating": 50_852, "net": 42_097},
+    ),
+]
+_CONCEPTS = {
+    "revenue": "RevenueFromContractWithCustomerExcludingAssessedTax",
+    "operating": "OperatingIncomeLoss",
+    "net": "NetIncomeLoss",
+}
+COMPANY_FACTS: dict[str, Any] = {
+    "facts": {
+        "us-gaap": {
+            concept: {
+                "units": {
+                    "USD": [
+                        {"accn": accn, "start": start, "end": end, "val": values[key] * 1_000_000}
+                        for accn, start, end, values in _REPORTED
+                    ]
+                }
+            }
+            for key, concept in _CONCEPTS.items()
+        }
+    }
+}
+
 # The required items as the filing's HTML has them, with EDGAR's entities for spaces and apostrophes.
 # Each text is repeated past the 2,000 characters the spec asks of an item.
 _REPEATS = 45
@@ -115,11 +170,21 @@ def _as_text(item: str) -> str:
 
 @pytest.fixture
 def example():
+    """sec_edgar with EDGAR stood in for: Apple's recent filings, or its company facts."""
     with (
         patch.object(sec_edgar, "_resolve_ticker", autospec=True, return_value=(320193, "Apple Inc.")),
-        patch.object(sec_edgar, "_edgar_get_json", autospec=True, return_value=SUBMISSIONS),
+        patch.object(sec_edgar, "_edgar_get_json", autospec=True, return_value=SUBMISSIONS) as get_json,
     ):
+        get_json.company_facts = COMPANY_FACTS
+        get_json.side_effect = lambda url, user_agent: (
+            get_json.company_facts if "/companyfacts/" in url else get_json.return_value
+        )
         yield sec_edgar
+
+
+def _spec_check(example, loaded: list[dict], **kwargs):
+    """Check a loaded filing against the 10-K spec, with the facts it reported."""
+    return SPEC.check(loaded, facts=example.filing_facts([loaded[0]["metadata"]], USER_AGENT), **kwargs)
 
 
 def _index_dag(name: str):
@@ -194,17 +259,16 @@ ITEM_SECTIONS = [section for section in SPEC.sections if section.item in ITEMS]
 
 def _check_filings(
     example, loaded: list[list[dict]], name: str = EXAMPLES[0]
-) -> tuple[list[dict], list[dict]]:
-    """Run the index Dag's check_filings task; return what it gives build_index, and its held_back XCom."""
+) -> tuple[list[dict], dict[str, Any]]:
+    """Run the index Dag's check_filings task; return what it gives build_index, and its XComs."""
     _, dag = _index_dag(name)
     ti = MagicMock(spec=["xcom_push"])
     result = dag.get_task("check_filings").python_callable(loaded=loaded, ti=ti)
-    [held_back] = [call.kwargs["value"] for call in ti.xcom_push.call_args_list]
-    return result, held_back
+    return result, {call.kwargs["key"]: call.kwargs["value"] for call in ti.xcom_push.call_args_list}
 
 
 def test_a_filing_that_meets_the_spec_becomes_one_labeled_document_per_item(example, tmp_path):
-    check = SPEC.check(_load(example, tmp_path, _filing_html()), by_section=True)
+    check = _spec_check(example, _load(example, tmp_path, _filing_html()), by_section=True)
 
     assert check.held_back == []
     metadata = {
@@ -238,7 +302,8 @@ def test_a_filing_with_an_item_only_in_its_table_of_contents_is_held_back(exampl
     caplog.clear()
 
     with caplog.at_level(logging.WARNING):
-        result, held_back = _check_filings(example, [loaded])
+        result, pushed = _check_filings(example, [loaded])
+    held_back = pushed["held_back"]
 
     assert result == []
     assert held_back == [
@@ -260,7 +325,7 @@ def test_a_heading_split_across_spans_mid_word_is_found(example, tmp_path):
         '<div><span style="font-weight:700">ITEM&#160;1A.&#160;&#160;RIS</span>'
         '<span style="font-weight:700">K FACTORS</span></div>',
     )
-    documents = SPEC.check(_load(example, tmp_path, split), by_section=True).passed
+    documents = _spec_check(example, _load(example, tmp_path, split), by_section=True).passed
 
     assert documents
     assert documents[1]["text"].split("\n")[0] == "ITEM 1A. RISK FACTORS"
@@ -272,7 +337,7 @@ def test_a_heading_laid_out_as_a_table_row_is_found(example, tmp_path):
         "<p><b>Item&#160;1A.&#160;&#160;Risk Factors</b></p>",
         "<table><tr><td>Item&#160;1A.</td><td>Risk Factors</td></tr></table>",
     )
-    documents = SPEC.check(_load(example, tmp_path, as_row), by_section=True).passed
+    documents = _spec_check(example, _load(example, tmp_path, as_row), by_section=True).passed
 
     assert documents
     assert documents[1]["text"].split("\n")[0] == "| Item 1A. | Risk Factors |"
@@ -286,8 +351,8 @@ def test_a_10kt_is_not_a_10k(example, tmp_path):
     example._edgar_get_json.return_value = submissions
     annual_reports = EdgarSource(forms=["10-KT"], metadata=FORM_10K.metadata)
 
-    latest_10k = SPEC.check(_load(example, tmp_path / "10-K", _filing_html()))
-    the_10kt = SPEC.check(_load(example, tmp_path / "10-KT", _filing_html(), annual_reports))
+    latest_10k = _spec_check(example, _load(example, tmp_path / "10-K", _filing_html()))
+    the_10kt = _spec_check(example, _load(example, tmp_path / "10-KT", _filing_html(), annual_reports))
 
     assert [result.document_id for result in latest_10k.results] == ["0000320193/10-K/2024-09-28"]
     assert [problem.message for problem in the_10kt.held_back[0].problems] == [
@@ -371,7 +436,8 @@ def test_a_filing_without_a_ticker_is_held_back_with_the_reason(example, tmp_pat
     caplog.clear()
 
     with caplog.at_level(logging.WARNING):
-        result, held_back = _check_filings(example, [loaded])
+        result, pushed = _check_filings(example, [loaded])
+    held_back = pushed["held_back"]
 
     assert result == []
     assert held_back == [{"ticker": None, "file_name": "aapl-20250927.htm", "reasons": ["missing ticker"]}]
@@ -569,7 +635,7 @@ def test_check_filings_leaves_out_skipped_and_held_back_filings(name, example, t
     assert [doc["metadata"]["section"] for doc in result[0]["documents"]] == [
         section.heading() for section in ITEM_SECTIONS
     ]
-    ti.xcom_push.assert_called_once_with(
+    ti.xcom_push.assert_any_call(
         key="held_back",
         value=[
             {
@@ -589,7 +655,67 @@ def test_held_back_is_pushed_empty_when_every_filing_passes(name, example, tmp_p
 
     dag.get_task("check_filings").python_callable(loaded=[_load(example, tmp_path, _filing_html())], ti=ti)
 
-    ti.xcom_push.assert_called_once_with(key="held_back", value=[])
+    ti.xcom_push.assert_any_call(key="held_back", value=[])
+
+
+def test_filing_facts_asks_sec_once_per_company_and_keeps_each_filings_own(example):
+    filings = [
+        {"cik": "0000320193", "accession_number": "0000320193-25-000079"},
+        {"cik": "0000320193", "accession_number": "0000320193-24-000123"},
+        # A filing loaded without them gets no facts; the spec check says what it is missing.
+        {"ticker": "AAPL"},
+    ]
+
+    facts = example.filing_facts(filings, USER_AGENT)
+
+    example._edgar_get_json.assert_called_once_with(
+        "https://data.sec.gov/api/xbrl/companyfacts/CIK0000320193.json", USER_AGENT
+    )
+    # Each 10-K's numbers, without the 10-Q's: the latest one's for two years, the other's for one.
+    assert {accession: len(values) for accession, values in facts.items()} == {
+        "0000320193-25-000079": 6,
+        "0000320193-24-000123": 3,
+    }
+    assert {fact.concept for fact in facts["0000320193-24-000123"]} == {
+        "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax",
+        "us-gaap:OperatingIncomeLoss",
+        "us-gaap:NetIncomeLoss",
+    }
+
+
+@pytest.mark.parametrize("name", EXAMPLES)
+def test_check_filings_pushes_the_numbers_each_filing_reported(name, example, tmp_path):
+    _, pushed = _check_filings(example, [_load(example, tmp_path, _filing_html(), name=name)], name=name)
+
+    assert pushed["facts"] == [
+        {
+            "ticker": "AAPL",
+            "document_id": "0000320193/10-K/2025-09-27",
+            "fiscal_year": 2025,
+            "revenue": 416_161e6,
+            "operating_income": 133_050e6,
+            "net_income": 112_010e6,
+        }
+    ]
+
+
+def test_a_filing_without_its_revenue_is_held_back(example, tmp_path):
+    # Every 10-K reports its revenue, so its absence has meant the reader got the filing wrong.
+    loaded = _load(example, tmp_path, _filing_html())
+    example._edgar_get_json.company_facts = {
+        "facts": {
+            "us-gaap": {k: v for k, v in COMPANY_FACTS["facts"]["us-gaap"].items() if "Revenue" not in k}
+        }
+    }
+
+    result, pushed = _check_filings(example, [loaded])
+
+    assert result == []
+    assert pushed["held_back"][0]["reasons"] == [
+        "missing fact revenue (tried us-gaap:Revenues, "
+        "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax, us-gaap:SalesRevenueNet)"
+    ]
+    assert pushed["facts"] == []
 
 
 def _checked_filing(example, folder) -> dict:

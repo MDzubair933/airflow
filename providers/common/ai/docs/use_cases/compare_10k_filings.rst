@@ -62,7 +62,9 @@ What this demonstrates
   ``@task`` functions over ``LangChainHook`` and FAISS.
 * :doc:`../document_specs` -- a document spec, ``filings_10k.spec.yaml``, says what each filing
   must carry, which of its fields identify it, and which items (Business, Risk Factors, MD&A,
-  Financial Statements, and Item 7A where a filing has it) it must contain. A filing that breaks
+  Financial Statements, and Item 7A where a filing has it) it must contain, and the numbers it
+  must report: its revenue, operating income and net income, which the index Dag fetches from
+  SEC's company facts and pushes as the ``facts`` XCom of ``check_filings``. A filing that breaks
   it is held back, with the reasons in the task log and in ``check_filings``' ``held_back``
   XCom, and its company keeps what was indexed from its last filing that passed instead of
   having the filing's cover pages indexed. Where filings come from is ``FORM_10K`` in

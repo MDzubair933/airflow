@@ -19,9 +19,9 @@ The rules for one type of document, kept in a YAML or JSON spec file apart from 
 
 A spec says what a valid document of its type carries and contains: its fields and how many
 values each takes, the fields that identify it, the sections it must contain and how to find
-them, and the languages it may be written in. :meth:`DocumentSpec.check` checks loaded documents
-against it, before they are embedded, and returns what it found in each one, so the task decides
-what to log, report or fail on.
+them, the numbers it must report, and the languages it may be written in.
+:meth:`DocumentSpec.check` checks loaded documents against it, before they are embedded, and
+returns what it found in each one, so the task decides what to log, report or fail on.
 
 Experimental: the spec format and this API can change in a minor release of this provider.
 """
@@ -40,10 +40,20 @@ from pydantic import BaseModel, BeforeValidator, Field, model_validator
 
 if TYPE_CHECKING:
     import os
+    from collections.abc import Mapping, Sequence
 
     from airflow.sdk import Param
 
-__all__ = ["DocumentField", "DocumentResult", "DocumentSpec", "Problem", "Section", "SpecCheck"]
+__all__ = [
+    "DocumentFact",
+    "DocumentField",
+    "DocumentResult",
+    "DocumentSpec",
+    "Fact",
+    "Problem",
+    "Section",
+    "SpecCheck",
+]
 
 
 def _normalize_count(value: Any) -> Any:
@@ -73,6 +83,8 @@ _AFTER_ITEM = r"\b[\s.:|–—-]*"
 # What must follow the next item's number for it to end the item before it, which tells a heading
 # from a reference such as "Item 7 of this report" at the start of a line.
 _AFTER_NEXT = r"[ \t]*[.:|–—-]"
+# The number of days a fact's period may span for each length: a 52/53-week year runs 364 or 371 days.
+_LENGTH_DAYS = {"year": (350, 380), "quarter": (80, 100)}
 _PARAM_TYPES = {
     "String": "string",
     "Integer": "integer",
@@ -310,11 +322,59 @@ class Section(BaseModel, extra="forbid"):
         )
 
 
+class DocumentFact(BaseModel, extra="forbid"):
+    """
+    A number a document must report, such as a filing's revenue for its fiscal year.
+
+    ``concepts`` are the names it may be reported under, such as XBRL tags, tried in order: the
+    first one reported for the document's own period wins.
+    """
+
+    concepts: list[str] = Field(min_length=1)
+    datatype: Literal["Decimal"] = "Decimal"
+    unit: str
+    # How long a period the number covers: a "year" or a "quarter", or an "instant", a value at
+    # one date, such as cash on hand.
+    length: Literal["year", "quarter", "instant"] = "year"
+    count: Count = "1"
+    if_missing: IfMissing | None = None
+    description: str | None = None
+
+    @model_validator(mode="after")
+    def _check(self) -> DocumentFact:
+        if _bounds(self.count)[1] != 1:
+            raise ValueError(f'a fact takes one value, so its count is "1" or "0-1", not {self.count!r}')
+        return self
+
+    def covers(self, fact: Fact, period_end: datetime.date | None) -> bool:
+        """Whether a reported value is this number: its unit, its period's length, and its end."""
+        if fact.unit != self.unit or (period_end is not None and fact.end != period_end):
+            return False
+        if self.length == "instant":
+            return fact.start is None
+        if fact.start is None:
+            return False
+        shortest, longest = _LENGTH_DAYS[self.length]
+        return shortest <= (fact.end - fact.start).days <= longest
+
+
+class Fact(BaseModel, frozen=True):
+    """A number a document reported, as the Dag passes it to the check and the result gives it back."""
+
+    # The name it was reported under, such as "us-gaap:Revenues".
+    concept: str
+    value: float
+    unit: str
+    # The period it covers; no start for a value at one date.
+    start: datetime.date | None = None
+    end: datetime.date
+
+
 class Problem(BaseModel, frozen=True):
     """
     One thing a document lacks or gets wrong, with its parts kept apart so a task can count them.
 
-    ``kind`` is ``count`` (a field, section or value missing or too many), ``value_datatype``,
+    ``kind`` is ``count`` (a field, section, value or fact missing or too many), ``value_datatype``,
     ``value_not_allowed``, ``value_pattern``, ``value_range``, ``short_section`` or ``language``.
     """
 
@@ -339,6 +399,8 @@ class DocumentResult(BaseModel, frozen=True):
     # Each section by its item, or its title: the length of each time it appears with at least its
     # minimum length, longest first; [] when it doesn't.
     sections: dict[str, list[int]]
+    # The numbers the spec asks for that the document reported, such as its revenue.
+    facts: dict[str, Fact] = {}
     problems: list[Problem]
 
 
@@ -386,6 +448,12 @@ class DocumentSpec(BaseModel, extra="forbid", populate_by_name=True):
     # A section counts only where its text is at least this long, so a table of contents line
     # doesn't. A section's own ``min_chars`` takes its place.
     min_section_chars: int = 1
+    # The numbers a document must report. The Dag passes each document's reported values to
+    # ``check()``, keyed by the document's ``facts_key`` field; each value must end on the date in
+    # its ``facts_period_end`` field, such as a filing's fiscal period end.
+    facts: dict[str, DocumentFact] = {}
+    facts_key: str | None = None
+    facts_period_end: str | None = None
 
     @model_validator(mode="after")
     def _check(self) -> DocumentSpec:
@@ -429,6 +497,16 @@ class DocumentSpec(BaseModel, extra="forbid", populate_by_name=True):
                         raise ValueError(
                             f"section {section.heading()!r} has titles in {unknown}, not in languages"
                         )
+        if self.facts and self.facts_key is None:
+            raise ValueError("facts need a facts_key, the field each document's facts are matched on")
+        if self.facts_key is not None and [self.facts_key] not in (self.primary_key, *self.unique_keys):
+            raise ValueError(
+                f"facts_key {self.facts_key!r} must be a unique key, such as an accession number"
+            )
+        if self.facts_period_end is not None and (
+            self.facts_period_end not in self.fields or self.fields[self.facts_period_end].datatype != "Date"
+        ):
+            raise ValueError(f"facts_period_end {self.facts_period_end!r} must be a Date field")
         return self
 
     @classmethod
@@ -478,7 +556,13 @@ class DocumentSpec(BaseModel, extra="forbid", populate_by_name=True):
             )
         return params
 
-    def check(self, documents: list[dict[str, Any]], *, by_section: bool = False) -> SpecCheck:
+    def check(
+        self,
+        documents: list[dict[str, Any]],
+        *,
+        by_section: bool = False,
+        facts: Mapping[str, Sequence[Fact | dict[str, Any]]] | None = None,
+    ) -> SpecCheck:
         """
         Check loaded documents against the spec, and label the ones that pass for embedding.
 
@@ -489,13 +573,28 @@ class DocumentSpec(BaseModel, extra="forbid", populate_by_name=True):
         and gets any field the spec works out or defaults. With ``by_section``, it becomes one
         document per section found, with the metadata its pages share and the section's heading
         as ``section``. The check logs nothing: the task reads the results.
+
+        ``facts`` gives the numbers each document reported, keyed by the value of its
+        ``facts_key`` field, such as a filing's accession number. The check doesn't fetch them, and
+        each document's result holds the ones the spec asks for. A spec with facts needs them:
+        without, the check fails, since that is a mistake in the Dag, not a gap in a document.
         """
+        if self.facts and facts is None:
+            from airflow.providers.common.compat.sdk import AirflowFailException
+
+            raise AirflowFailException(
+                f"The {self.label} spec asks for facts ({', '.join(self.facts)}): pass check() each "
+                f"document's reported values as facts, keyed by its {self.facts_key}"
+            )
+        reported = {
+            key: [Fact.model_validate(value) for value in values] for key, values in (facts or {}).items()
+        }
         groups: dict[str, list[dict[str, Any]]] = {}
         for document in documents:
             groups.setdefault(self._group_key(document["metadata"]), []).append(document)
         results, passed = [], []
         for docs in groups.values():
-            result, labeled = self._check_document(docs, by_section=by_section)
+            result, labeled = self._check_document(docs, by_section=by_section, reported=reported)
             results.append(result)
             passed += labeled
         summary = {
@@ -534,7 +633,7 @@ class DocumentSpec(BaseModel, extra="forbid", populate_by_name=True):
         return values
 
     def _check_document(
-        self, docs: list[dict[str, Any]], *, by_section: bool
+        self, docs: list[dict[str, Any]], *, by_section: bool, reported: dict[str, list[Fact]]
     ) -> tuple[DocumentResult, list[dict[str, Any]]]:
         first = docs[0]["metadata"]
         shared = {
@@ -572,12 +671,14 @@ class DocumentSpec(BaseModel, extra="forbid", populate_by_name=True):
             )
 
         sections, bodies = self._check_sections(text, values, language, problems)
+        found_facts = self._check_facts(values, reported, problems)
         result = DocumentResult(
             document_id=document_id,
             file_name=first.get("file_name"),
             language=language,
             passed=not any(problem.holds_back for problem in problems),
             sections=sections,
+            facts=found_facts,
             problems=problems,
         )
         if not result.passed:
@@ -595,6 +696,40 @@ class DocumentSpec(BaseModel, extra="forbid", populate_by_name=True):
         else:
             labeled = [{**doc, "metadata": {**doc["metadata"], **labels}} for doc in docs]
         return result, labeled
+
+    def _check_facts(
+        self, values: dict[str, Any], reported: dict[str, list[Fact]], problems: list[Problem]
+    ) -> dict[str, Fact]:
+        """Find each number the spec asks for among the document's values, trying its concepts in order."""
+        if not self.facts or self.facts_key is None:
+            return {}
+        own = reported.get(str(values.get(self.facts_key)), [])
+        period_end = _as_date(values.get(self.facts_period_end)) if self.facts_period_end else None
+        found = {}
+        for name, rule in self.facts.items():
+            fact = next(
+                (
+                    value
+                    for concept in rule.concepts
+                    for value in own
+                    if value.concept == concept and rule.covers(value, period_end)
+                ),
+                None,
+            )
+            if fact is not None:
+                found[name] = fact
+            elif _bounds(rule.count)[0]:
+                problems.append(
+                    Problem(
+                        kind="count",
+                        about=name,
+                        message=f"missing fact {name} (tried {', '.join(rule.concepts)})",
+                        found=0,
+                        expected=rule.count,
+                        holds_back=rule.if_missing == "hold_back",
+                    )
+                )
+        return found
 
     def _language(self, values: dict[str, Any], text: str, problems: list[Problem]) -> str | None:
         """Tell the language: the loader's, else the spec's only one, else the one whose titles matched."""

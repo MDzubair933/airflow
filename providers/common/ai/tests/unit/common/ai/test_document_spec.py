@@ -26,8 +26,9 @@ import yaml
 from pydantic import ValidationError
 
 import airflow.providers.common.ai as common_ai
-from airflow.providers.common.ai.document_spec import DocumentSpec, Problem, Section, SpecCheck
+from airflow.providers.common.ai.document_spec import DocumentSpec, Fact, Problem, Section, SpecCheck
 from airflow.providers.common.ai.operators.document_loader import DocumentLoaderOperator
+from airflow.providers.common.compat.sdk import AirflowFailException
 
 SPEC_FILE = Path(common_ai.__file__).parent / "example_dags" / "filings_10k.spec.yaml"
 SPEC = DocumentSpec.load(SPEC_FILE)
@@ -50,6 +51,26 @@ APPLE_2025_LABELS = {
 }
 MDA = "Item 7. Management's Discussion and Analysis of Financial Condition and Results of Operations"
 
+
+def _year(concept: str, value: float, end: str, start: str) -> Fact:
+    return Fact.model_validate(
+        {"concept": f"us-gaap:{concept}", "value": value, "unit": "USD", "start": start, "end": end}
+    )
+
+
+# What Apple's fiscal 2025 10-K reported, as SEC's company facts list it under its accession
+# number: its own fiscal year, and the year before it compares it with.
+APPLE_FACTS = {
+    APPLE["accession_number"]: [
+        _year("RevenueFromContractWithCustomerExcludingAssessedTax", 416_161e6, "2025-09-27", "2024-09-29"),
+        _year("RevenueFromContractWithCustomerExcludingAssessedTax", 391_035e6, "2024-09-28", "2023-10-01"),
+        _year("OperatingIncomeLoss", 133_050e6, "2025-09-27", "2024-09-29"),
+        _year("OperatingIncomeLoss", 123_216e6, "2024-09-28", "2023-10-01"),
+        _year("NetIncomeLoss", 112_010e6, "2025-09-27", "2024-09-29"),
+        _year("NetIncomeLoss", 93_736e6, "2024-09-28", "2023-10-01"),
+    ]
+}
+
 # The four items the spec requires, each repeated past the 2,000 characters it asks for. The same
 # text stands for every year, as boilerplate does.
 _ITEMS = {
@@ -71,6 +92,11 @@ def _extract(section: Section, text: str, spec: DocumentSpec = SPEC) -> str:
     one = spec.model_copy(update={"sections": [section]})
     spans = one.find_sections(text)[one.section_key(section)]
     return spans[0] if spans else ""
+
+
+def _check(documents: list[dict], **kwargs) -> SpecCheck:
+    """Check documents against the 10-K spec, with Apple's reported facts."""
+    return SPEC.check(documents, facts=APPLE_FACTS, **kwargs)
 
 
 def _document(text: str = _FILING, file_name: str = "a.htm", **metadata) -> dict:
@@ -226,7 +252,7 @@ def test_an_item_under_another_title_is_labeled_by_its_main_title():
     # ServiceNow titles Item 8 "Consolidated Financial Statements and Supplementary Data".
     filing = _FILING.replace("Item 8. Financial", "Item 8. Consolidated Financial")
 
-    check = SPEC.check([_document(filing)], by_section=True)
+    check = _check([_document(filing)], by_section=True)
 
     [statements] = [doc for doc in check.passed if doc["text"].startswith("Item 8.")]
     assert statements["metadata"]["section"] == "Item 8. Financial Statements and Supplementary Data"
@@ -240,7 +266,7 @@ def test_a_table_of_contents_entry_alone_does_not_count():
         "Item 1A. Risk Factors\n", "Item 1A. Risk Factors 5\nItem 1B. Unresolved 17\n"
     ).replace(_ITEMS["Item 1A. Risk Factors"] * _REPEATS, "")
 
-    [result] = SPEC.check([_document(toc_only)]).results
+    [result] = _check([_document(toc_only)]).results
 
     assert not result.passed
     assert result.problems == [
@@ -282,7 +308,7 @@ def test_an_item_that_only_points_elsewhere_does_not_count(item, pointer):
     # Embedding it would index a pointer in place of the item.
     filing = _FILING.replace(f"{item}\n{_ITEMS[item] * _REPEATS}", pointer)
 
-    [held_back] = SPEC.check([_document(filing)]).held_back
+    [held_back] = _check([_document(filing)]).held_back
 
     assert [problem.message for problem in held_back.problems] == [
         f"{item} has {len(pointer)} characters, fewer than 2000"
@@ -310,7 +336,7 @@ def test_an_optional_item_counts_from_its_own_minimum(text, sections):
     # hold the filing back either.
     filing = _FILING.replace("Item 8. ", f"{MARKET_RISK}\n{text}\nItem 8. ")
 
-    check = SPEC.check([_document(filing)], by_section=True)
+    check = _check([_document(filing)], by_section=True)
 
     [result] = check.results
     assert result.passed
@@ -326,7 +352,7 @@ def test_items_are_found_across_a_documents_pages():
         for n, (heading, text) in enumerate(_ITEMS.items(), start=1)
     ]
 
-    check = SPEC.check(pages)
+    check = _check(pages)
 
     assert check.summary == {"documents": 1, "passed": 1, "held_back": 0}
     assert [doc["metadata"]["page_number"] for doc in check.passed] == [1, 2, 3, 4]
@@ -342,7 +368,7 @@ def test_by_section_gives_one_document_per_section_with_what_its_pages_share():
         _document("\n".join(items[2:]), "aapl-10k.pdf", page_number=2),
     ]
 
-    check = SPEC.check(pages, by_section=True)
+    check = _check(pages, by_section=True)
 
     metadata = {**APPLE_2025, "file_name": "aapl-10k.pdf", **APPLE_2025_LABELS}
     assert [(doc["metadata"], doc["text"].split("\n")[0]) for doc in check.passed] == [
@@ -358,7 +384,7 @@ def test_pages_with_the_same_primary_key_are_one_document():
     second = "\n".join(f"{heading}\n{text * _REPEATS}" for heading, text in items[2:])
     pages = [_document(first, file_path="x/a.htm"), _document(second, file_path="y/a.htm")]
 
-    [result] = SPEC.check(pages).results
+    [result] = _check(pages).results
 
     assert result.passed
     assert result.document_id == "0000320193/10-K/2025-09-27"
@@ -383,7 +409,7 @@ class TestAcceptance:
             for doc in _load(tmp_path, f"aapl-10k-{year}.txt", **APPLE, fiscal_period_end=end)
         ]
 
-        check = SPEC.check(documents)
+        check = _check(documents)
 
         assert check.spec == "US Financials 10-K 0.3"
         assert check.summary == {"documents": 2, "passed": 2, "held_back": 0}
@@ -398,7 +424,7 @@ class TestAcceptance:
         """AT2: without fiscal_period_end there is no document_id, so the filing is held back."""
         documents = _load(tmp_path, "aapl-10k-2025.txt", **APPLE)
 
-        check = SPEC.check(documents)
+        check = _check(documents)
 
         assert check.passed == []
         [result] = check.results
@@ -413,7 +439,7 @@ class TestAcceptance:
         """AT3: an 8-K is not an annual report, so it is held back, and the result names the allowed form."""
         documents = _load(tmp_path, "aapl-8k-2025.txt", **{**APPLE_2025, "form_type": "8-K"})
 
-        [result] = SPEC.check(documents).results
+        [result] = _check(documents).results
 
         assert not result.passed
         assert result.problems == [
@@ -436,7 +462,7 @@ class TestAcceptance:
         )
         documents = _load(tmp_path, "aapl-10k-2025.txt", without_risk_factors, **APPLE_2025)
 
-        check = SPEC.check(documents)
+        check = _check(documents)
 
         assert check.summary == {"documents": 1, "passed": 0, "held_back": 1, "count": 1}
         assert [p.message for p in check.results[0].problems] == ["missing Item 1A. Risk Factors"]
@@ -727,7 +753,9 @@ def test_a_translation_whose_language_cant_be_told_is_held_back():
     ],
 )
 def test_the_fiscal_year_is_worked_out_from_the_period_end(period_end, year_end, fiscal_year):
-    check = SPEC.check([_document(fiscal_period_end=period_end, fiscal_year_end=year_end)])
+    check = SPEC.model_copy(update={"facts": {}}).check(
+        [_document(fiscal_period_end=period_end, fiscal_year_end=year_end)]
+    )
 
     assert check.passed[0]["metadata"]["fiscal_year"] == fiscal_year
 
@@ -780,7 +808,7 @@ def test_params_come_from_the_fields_marked_param():
 
 
 def test_a_check_result_cannot_be_changed():
-    check = SPEC.check([])
+    check = _check([])
 
     assert check == SpecCheck(
         spec="US Financials 10-K 0.3",
@@ -790,3 +818,138 @@ def test_a_check_result_cannot_be_changed():
     )
     with pytest.raises(ValidationError, match="frozen"):
         check.passed = []
+
+
+def test_each_fact_takes_the_first_of_its_concepts_reported_for_the_documents_own_year():
+    # Lyft reports both revenue tags for fiscal 2025; Revenues, its total, comes first in the spec.
+    # Broadcom reports its net income only as ProfitLoss.
+    filing = {
+        "accession_number": "0001759509-26-006960",
+        "fiscal_period_end": "2025-12-31",
+        "fiscal_year_end": "1231",
+    }
+    facts = {
+        filing["accession_number"]: [
+            _year(
+                "RevenueFromContractWithCustomerExcludingAssessedTax", 5_895.5e6, "2025-12-31", "2025-01-01"
+            ),
+            _year("Revenues", 6_316.3e6, "2025-12-31", "2025-01-01"),
+            _year("Revenues", 5_786.0e6, "2024-12-31", "2024-01-01"),
+            _year("ProfitLoss", 2_844e6, "2025-12-31", "2025-01-01"),
+        ]
+    }
+
+    [result] = SPEC.check([_document(**filing)], facts=facts).results
+
+    assert result.passed
+    assert {name: (fact.concept, fact.value) for name, fact in result.facts.items()} == {
+        "revenue": ("us-gaap:Revenues", 6_316.3e6),
+        "net_income": ("us-gaap:ProfitLoss", 2_844e6),
+    }
+    # Operating income isn't a required line, so it is just absent.
+    assert result.problems == []
+
+
+def test_a_quarter_or_another_year_is_not_the_filings_own_number():
+    facts = {
+        APPLE["accession_number"]: [
+            _year("Revenues", 102_466e6, "2025-09-27", "2025-06-29"),  # the fourth quarter alone
+            _year("Revenues", 391_035e6, "2024-09-28", "2023-10-01"),  # the year before
+            _year("NetIncomeLoss", 112_010e6, "2025-09-27", "2024-09-29"),
+        ]
+    }
+
+    [result] = SPEC.check([_document()], facts=facts).results
+
+    assert not result.passed
+    assert list(result.facts) == ["net_income"]
+    assert result.problems == [
+        Problem(
+            kind="count",
+            about="revenue",
+            message="missing fact revenue (tried us-gaap:Revenues, "
+            "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax, us-gaap:SalesRevenueNet)",
+            found=0,
+            expected="1",
+            holds_back=True,
+        )
+    ]
+
+
+def test_the_facts_are_on_the_result_not_on_the_chunks():
+    check = _check([_document()], by_section=True)
+
+    assert check.results[0].facts["net_income"] == Fact(
+        concept="us-gaap:NetIncomeLoss",
+        value=112_010e6,
+        unit="USD",
+        start=datetime.date(2024, 9, 29),
+        end=datetime.date(2025, 9, 27),
+    )
+    assert check.passed
+    assert not any("revenue" in doc["metadata"] or "net_income" in doc["metadata"] for doc in check.passed)
+
+
+def test_facts_can_be_passed_as_dicts():
+    # As they come back from XCom.
+    as_dicts = {key: [fact.model_dump(mode="json") for fact in facts] for key, facts in APPLE_FACTS.items()}
+
+    [result] = SPEC.check([_document()], facts=as_dicts).results
+
+    assert result.facts["revenue"].value == 416_161e6
+
+
+def test_a_spec_with_facts_needs_the_documents_facts():
+    # Leaving them out is a mistake in the Dag, which a retry won't fix, not a gap in a document.
+    with pytest.raises(AirflowFailException, match="keyed by its accession_number"):
+        SPEC.check([_document()])
+
+
+def test_a_value_at_one_date_is_an_instant():
+    spec = _spec(
+        fields={"id": {}, "period_end": {"datatype": "Date"}},
+        primary_key=["id"],
+        facts_key="id",
+        facts_period_end="period_end",
+        facts={"cash": {"concepts": ["us-gaap:Cash"], "unit": "USD", "length": "instant"}},
+    )
+    facts = {"a": [{"concept": "us-gaap:Cash", "value": 29_943e6, "unit": "USD", "end": "2025-09-27"}]}
+
+    [result] = spec.check(
+        [{"text": "x", "metadata": {"id": "a", "period_end": "2025-09-27"}}], facts=facts
+    ).results
+
+    assert result.facts["cash"].value == 29_943e6
+
+
+@pytest.mark.parametrize(
+    ("spec", "message"),
+    [
+        pytest.param(
+            {"facts": {"x": {"concepts": ["c"], "unit": "USD"}}},
+            "facts need a facts_key",
+            id="facts-without-a-key",
+        ),
+        pytest.param(
+            {"fields": {"a": {}}, "facts_key": "a"}, "facts_key 'a' must be a unique key", id="key-not-unique"
+        ),
+        pytest.param(
+            {
+                "fields": {"a": {}},
+                "primary_key": ["a"],
+                "facts_key": "a",
+                "facts": {"x": {"concepts": ["c"], "unit": "USD", "count": "1+"}},
+            },
+            'a fact takes one value, so its count is "1" or "0-1"',
+            id="fact-count",
+        ),
+        pytest.param(
+            {"fields": {"a": {}, "d": {}}, "primary_key": ["a"], "facts_key": "a", "facts_period_end": "d"},
+            "facts_period_end 'd' must be a Date field",
+            id="period-end-not-a-date",
+        ),
+    ],
+)
+def test_facts_that_cant_be_matched_do_not_load(spec, message):
+    with pytest.raises(ValidationError, match=re.escape(message)):
+        _spec(**spec)

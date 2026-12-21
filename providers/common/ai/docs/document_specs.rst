@@ -157,6 +157,29 @@ doesn't list is a problem, and the document is kept. A type whose documents come
 languages puts ``language`` in its primary key, so a translation is a document of its own and
 doesn't replace the original's chunks.
 
+Facts
+-----
+
+``facts`` names the numbers a document must report, such as a filing's revenue. Each fact has
+the ``concepts`` it may be reported under, such as XBRL tags, tried in order; its ``unit``,
+such as ``USD``; its ``length``, ``year``, ``quarter`` or ``instant`` (a value at one date,
+such as cash on hand); a ``count``, ``"1"`` or ``"0-1"``; and ``if_missing``.
+
+The check doesn't fetch the numbers: the Dag passes each document's reported values to
+``check(facts=...)``, as a list of
+:class:`~airflow.providers.common.ai.document_spec.Fact` (or dicts with the same keys) keyed by
+the value of the document's ``facts_key`` field, which must be one of its unique keys, such as a
+filing's accession number. A report gives earlier periods too, for comparison, so each value
+must end on the date in the document's ``facts_period_end`` field, and the first concept
+reported for that period wins. A spec with facts needs them: ``check()`` without them fails,
+since that is a mistake in the Dag, not a gap in a document.
+
+In the 10-K spec, revenue tries ``us-gaap:Revenues`` first: Lyft reports both it, its total, and
+``us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax``, a part. The 10-K examples fetch
+the values from SEC's company facts, one request per company, with ``filing_facts()`` in
+``sec_edgar.py``. The numbers go on each document's result, once per document, not on every
+chunk.
+
 When something is missing
 -------------------------
 
@@ -175,11 +198,14 @@ document and records the problem:
      - Kept, with the field's ``default`` if the spec gives one.
    * - A section
      - Kept, without that section.
+   * - A fact
+     - Kept, without that number.
 
-``if_missing: hold_back`` or ``if_missing: keep`` changes that for one field or section. The
-10-K spec holds a filing back without one of its four required items: every 10-K has them, so
-a missing one has meant the reader got the filing wrong. Too many values, or a section that
-appears more often than its count allows, is reported and never holds a document back.
+``if_missing: hold_back`` or ``if_missing: keep`` changes that for one field, section or fact.
+The 10-K spec holds a filing back without one of its four required items, its revenue or its net
+income: every 10-K has them, so a missing one has meant the reader got the filing wrong. Too many
+values, or a section that appears more often than its count allows, is reported and never holds
+a document back.
 
 Checking documents
 ------------------
@@ -193,9 +219,11 @@ Checking documents
 
     @task
     def check_filings(loaded: list[list[dict]]) -> list[dict]:
+        # Each filing's reported values, keyed by its accession number, the spec's facts_key.
+        facts = filing_facts([documents[0]["metadata"] for documents in loaded if documents], USER_AGENT)
         result = []
         for documents in loaded:
-            check = SPEC.check(documents, by_section=True)
+            check = SPEC.check(documents, by_section=True, facts=facts)
             for held_back in check.held_back:
                 log.warning("Held back %s: %s", held_back.file_name, [p.message for p in held_back.problems])
             if check.passed:
@@ -210,7 +238,8 @@ Checking documents
   any field it works out or defaults. They carry the text, so at scale embed them in the same
   task, or write them to object storage, rather than return them through XCom.
 * ``results``: one per document, with its ``document_id``, ``file_name``, ``language``,
-  whether it ``passed``, the length of each section found, and its ``problems``.
+  whether it ``passed``, the length of each section found, the ``facts`` it reported, and its
+  ``problems``.
 * ``summary``: documents checked, passed and held back, and problems by kind.
 
 Each problem keeps its parts, so a later task can count, report or alert on them without
@@ -252,7 +281,6 @@ test that loads each spec catches a broken one before a Dag does:
 Not yet
 -------
 
-* The numbers a document must report, such as a filing's revenue, and documents a document
-  relates to, such as a 10-K's 10-Qs, are planned for the spec format.
+* Documents a document relates to, such as a 10-K's 10-Qs, are planned for the spec format.
 * Sections are found in text. When parsers report headings, a section will be matched against
   them first.

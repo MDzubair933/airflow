@@ -96,3 +96,36 @@ section_headings:
 # Financial Statements ...". Those run to a few hundred characters; the items of a large
 # company's 10-K run to well over 10,000.
 min_section_chars: 2000
+
+# The numbers every filing must report, from its XBRL tags: each fact tries its tags in order and
+# takes the first one reported for the filing's own fiscal year, the year ending on
+# fiscal_period_end (a 10-K also reports the two years before). The Dag passes each filing's
+# reported values, from SEC's company facts, matched on its accession number. The SEC's income
+# statement format for commercial companies (Regulation S-X, Rule 5-03) has a revenue and a net
+# income line, so a filing without one is held back: the reader has most likely got it wrong.
+# Operating income isn't a required line. Banks and insurers report revenue differently.
+facts_key: accession_number
+facts_period_end: fiscal_period_end
+facts:
+  # Lyft reports both of the first two tags; Revenues, its total, comes first.
+  revenue:
+    concepts:
+      - us-gaap:Revenues
+      - us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax
+      - us-gaap:SalesRevenueNet
+    unit: USD
+    length: year
+    count: "1"
+    if_missing: hold_back
+  operating_income:
+    concepts: [us-gaap:OperatingIncomeLoss]
+    unit: USD
+    length: year
+    count: "0-1"
+  # Broadcom reports its net income only as ProfitLoss.
+  net_income:
+    concepts: [us-gaap:NetIncomeLoss, us-gaap:ProfitLoss]
+    unit: USD
+    length: year
+    count: "1"
+    if_missing: hold_back

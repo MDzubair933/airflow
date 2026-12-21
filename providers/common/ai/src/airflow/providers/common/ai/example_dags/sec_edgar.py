@@ -31,10 +31,12 @@ import json
 import logging
 import urllib.request
 import uuid
+from collections.abc import Iterable
 from typing import Any
 
 from pydantic import BaseModel
 
+from airflow.providers.common.ai.document_spec import Fact
 from airflow.providers.common.compat.sdk import AirflowFailException, ObjectStoragePath
 
 log = logging.getLogger(__name__)
@@ -187,3 +189,44 @@ def _save_filing(
             **filing["metadata"],
         },
     }
+
+
+def filing_facts(filings: Iterable[dict[str, Any]], user_agent: str) -> dict[str, list[Fact]]:
+    """
+    Fetch the numbers each filing reported, from SEC's company facts: one request per company.
+
+    ``filings`` are the filings' metadata, each with its ``cik`` and ``accession_number``, as
+    :func:`download_filing` gives them. Returns each filing's facts by its accession number: every
+    value it reported, for its own period and for the periods it compares it with, so a spec picks
+    the one that ends on the filing's period end.
+    """
+    accessions: dict[str, set[str]] = {}
+    for metadata in filings:
+        # A filing without these gets no facts, and the spec check says what it is missing.
+        if metadata.get("cik") and metadata.get("accession_number"):
+            accessions.setdefault(metadata["cik"], set()).add(metadata["accession_number"])
+    facts: dict[str, list[Fact]] = {accession: [] for wanted in accessions.values() for accession in wanted}
+    for cik, wanted in accessions.items():
+        company = _edgar_get_json(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json", user_agent)
+        for accession, fact in company_facts(company, wanted):
+            facts[accession].append(fact)
+    return facts
+
+
+def company_facts(company: dict[str, Any], accessions: set[str]) -> Iterable[tuple[str, Fact]]:
+    """Yield each value SEC's company facts list under one of ``accessions``, with its accession number."""
+    for taxonomy, concepts in company.get("facts", {}).items():
+        for name, concept in concepts.items():
+            for unit, rows in concept.get("units", {}).items():
+                for row in rows:
+                    if row.get("accn") in accessions:
+                        yield (
+                            row["accn"],
+                            Fact(
+                                concept=f"{taxonomy}:{name}",
+                                value=row["val"],
+                                unit=unit,
+                                start=row.get("start"),
+                                end=row["end"],
+                            ),
+                        )
